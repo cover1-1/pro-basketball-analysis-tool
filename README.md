@@ -4,6 +4,19 @@ Built using Python, with statistical modeling and API integration for real-time 
 
 The goal of the project is to explore quantitative sports analytics and automate data-driven decision-making for professional basketball analysis.
 
+## Strategy safeguards
+
+Recommendations are generated only from live moneyline odds. The app removes
+each sportsbook's margin, uses a median no-vig market probability as the
+benchmark, and shrinks Elo probabilities toward that benchmark. It declines
+synthetic fallback odds, small edges, and low-EV bets. Stakes use one-eighth
+Kelly and are capped at 1% of bankroll per bet.
+
+These controls reduce avoidable model risk; they do not establish a profitable
+strategy. Before changing the thresholds or risking funds, validate the model
+with a time-ordered historical backtest, including Brier score, calibration,
+ROI, closing-line value, and drawdown.
+
 ## Setup
 
 Install dependencies with `pip install -r requirements.txt`. To use live Odds

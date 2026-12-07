@@ -28,6 +28,20 @@ class Game:
     game_id: str
     commence_time: Optional[str] = None
 
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    """Conservative guardrails for an unvalidated betting model.
+
+    These values should be tuned only with walk-forward backtests; they are
+    deliberately restrictive until the model has demonstrated calibration.
+    """
+    elo_weight: float = 0.35
+    min_edge: float = 0.025
+    min_expected_value: float = 0.02
+    kelly_fraction: float = 0.125
+    max_bet_fraction: float = 0.01
+
 class EloRatingSystem:
     """Elo rating system for team strength estimation"""
     
@@ -203,10 +217,13 @@ class EloRatingSystem:
 class BettingAdvisor:
     """Main betting advisor class with AI analysis capabilities"""
     
-    def __init__(self, bankroll: float = 1000.0, use_elo: bool = True):
+    def __init__(self, bankroll: float = 1000.0, use_elo: bool = True,
+                 strategy: StrategyConfig = StrategyConfig()):
         self.bankroll = bankroll
         self.bet_history = []
         self.use_elo = use_elo
+        self.strategy = strategy
+        self._using_mock_data = False
         
         # Initialize Elo system
         if self.use_elo:
@@ -282,12 +299,18 @@ class BettingAdvisor:
         Formula: (bp - q) / b
         where b = decimal odds - 1, p = win probability, q = 1 - p
         """
+        if not 0 < win_prob < 1 or odds <= 1:
+            return 0.0
         b = odds - 1
         q = 1 - win_prob
         kelly = (b * win_prob - q) / b
         
-        # Use fractional Kelly (0.25) for safety
-        return max(0, kelly * 0.25)
+        # A small fractional Kelly plus a hard per-bet cap limits damage from
+        # model error. Never use full Kelly without substantial calibration.
+        return min(
+            self.strategy.max_bet_fraction,
+            max(0.0, kelly * self.strategy.kelly_fraction),
+        )
     
     def calculate_expected_value(self, win_prob: float, odds: float, stake: float = 1) -> float:
         """Calculate expected value of a bet"""
@@ -295,6 +318,38 @@ class BettingAdvisor:
         loss_amount = stake
         ev = (win_prob * win_amount) - ((1 - win_prob) * loss_amount)
         return ev
+
+    @staticmethod
+    def no_vig_probabilities(odds: List[Bet]) -> Dict[tuple, float]:
+        """Remove each book's moneyline margin before comparing probabilities."""
+        by_book: Dict[str, List[Bet]] = {}
+        for bet in odds:
+            if bet.odds > 1 and bet.bet_type.endswith(" ML"):
+                by_book.setdefault(bet.book, []).append(bet)
+
+        fair: Dict[tuple, float] = {}
+        for book, book_bets in by_book.items():
+            raw = [1 / bet.odds for bet in book_bets]
+            total = sum(raw)
+            if len(book_bets) == 2 and total > 0:
+                for bet, probability in zip(book_bets, raw):
+                    fair[(book, bet.bet_type)] = probability / total
+        return fair
+
+    def consensus_market_probabilities(self, odds: List[Bet]) -> Dict[str, float]:
+        """Return robust consensus no-vig probabilities across available books."""
+        fair = self.no_vig_probabilities(odds)
+        samples: Dict[str, List[float]] = {}
+        for (_, bet_type), probability in fair.items():
+            samples.setdefault(bet_type, []).append(probability)
+        return {bet_type: statistics.median(values) for bet_type, values in samples.items()}
+
+    def model_probability(self, elo_probability: float, market_probability: float) -> float:
+        """Shrink Elo toward the no-vig market until backtests justify otherwise."""
+        return (
+            self.strategy.elo_weight * elo_probability
+            + (1 - self.strategy.elo_weight) * market_probability
+        )
     
     def fetch_odds_api(self, sport: str = "basketball_nba",
                        regions: str = "us", markets: str = "h2h,spreads",
@@ -322,6 +377,7 @@ class BettingAdvisor:
             print("  2. Set environment variable: export ODDS_API_KEY='your_key_here'")
             print("  3. Or pass api_key parameter to this function\n")
             
+            self._using_mock_data = True
             return self._mock_games()
         
         # Real API call
@@ -352,12 +408,13 @@ class BettingAdvisor:
             
             print(f"Fetched {len(games)} games from The Odds API")
             print(f"Requests remaining: {response.headers.get('x-requests-remaining', 'Unknown')}")
-            
+            self._using_mock_data = False
             return games
             
         except requests.exceptions.RequestException as e:
             print(f"Error fetching from API: {e}")
             print("Falling back to mock data...\n")
+            self._using_mock_data = True
             return self._mock_games()
     
     def get_mock_odds(self, game: Game, api_key: str = None) -> List[Bet]:
@@ -407,6 +464,7 @@ class BettingAdvisor:
                     
                     if bets:
                         print(f"Fetched real odds from {len(set(b.book for b in bets))} bookmakers")
+                        self._using_mock_data = False
                         return bets
                         
             except Exception as e:
@@ -414,6 +472,7 @@ class BettingAdvisor:
                 print("Using mock odds instead...\n")
         
         # Fallback to mock odds
+        self._using_mock_data = True
         import random
         
         books = ["DraftKings", "FanDuel", "BetMGM"]
@@ -481,19 +540,12 @@ Current Odds:
 Provide analysis in JSON format with these fields:
 {{
   "matchup_analysis": "2-3 sentence analysis of the matchup",
-  "value_bets": [
-    {{
-      "team": "team name",
-      "bet_type": "moneyline/spread/total",
-      "estimated_win_prob": 0.XX (as decimal, e.g., 0.55 for 55%),
-      "reasoning": "why this has value"
-    }}
-  ],
   "risk_factors": ["factor 1", "factor 2"],
   "confidence_level": "high/medium/low",
   "elo_vs_market": "brief comparison of Elo prediction vs market odds (if Elo data provided)"
 }}
 
+Do not estimate win probabilities, recommend wagers, or claim profitability.
 Return ONLY valid JSON, no other text."""
 
         try: 
@@ -520,7 +572,7 @@ Return ONLY valid JSON, no other text."""
     
     def find_best_odds(self, bets: List[Bet], bet_type: str) -> Optional[Bet]:
         """Find the best odds for a specific bet type"""
-        matching_bets = [b for b in bets if bet_type.lower() in b.bet_type.lower()]
+        matching_bets = [b for b in bets if b.bet_type.lower() == bet_type.lower()]
         if not matching_bets:
             return None
         return max(matching_bets, key=lambda x: x.odds)
@@ -549,54 +601,76 @@ Return ONLY valid JSON, no other text."""
         # Get odds
         odds = self.get_mock_odds(game)
         
-        # AI analysis
+        # The LLM is explanatory only. It must never supply probabilities or
+        # choose wagers; those decisions use deterministic, auditable logic.
         ai_analysis = self.analyze_with_ai(game, odds, elo_prediction)
-        
         if "error" in ai_analysis:
-            print(f"Error: {ai_analysis['error']}")
-            return ai_analysis
-        
-        # Calculate recommendations
+            ai_analysis = {
+                "matchup_analysis": "LLM commentary unavailable; model output only.",
+                "value_bets": [],
+                "risk_factors": [ai_analysis["error"]],
+                "confidence_level": "low",
+                "elo_vs_market": "",
+            }
+
         recommendations = []
-        
-        for value_bet in ai_analysis.get("value_bets", []):
-            best_odds = self.find_best_odds(odds, value_bet["team"])
-            
-            if best_odds:
-                win_prob = value_bet["estimated_win_prob"]
-                kelly_pct = self.calculate_kelly_criterion(win_prob, best_odds.odds)
-                ev = self.calculate_expected_value(win_prob, best_odds.odds, 100)
-                
-                # Compare with Elo if available
-                elo_edge = None
-                if elo_prediction:
-                    market_prob = best_odds.implied_prob
-                    if value_bet["team"].lower() in game.home_team.lower():
-                        elo_prob = elo_prediction['home_win_prob']
-                    else:
-                        elo_prob = elo_prediction['away_win_prob']
-                    elo_edge = elo_prob - market_prob
-                
+        market_probabilities = self.consensus_market_probabilities(odds)
+        strategy_notes = []
+
+        if self._using_mock_data:
+            strategy_notes.append("No bets: odds are synthetic fallback data, not live prices.")
+        elif not elo_prediction:
+            strategy_notes.append("No bets: an Elo prediction is required for this strategy.")
+        else:
+            for team, elo_probability in (
+                (game.home_team, elo_prediction["home_win_prob"]),
+                (game.away_team, elo_prediction["away_win_prob"]),
+            ):
+                bet_type = f"{team} ML"
+                market_probability = market_probabilities.get(bet_type)
+                best_odds = self.find_best_odds(odds, bet_type)
+                if market_probability is None or best_odds is None:
+                    continue
+
+                win_probability = self.model_probability(elo_probability, market_probability)
+                edge = win_probability - market_probability
+                ev_per_dollar = self.calculate_expected_value(win_probability, best_odds.odds)
+                if edge < self.strategy.min_edge or ev_per_dollar < self.strategy.min_expected_value:
+                    continue
+
+                stake_fraction = self.calculate_kelly_criterion(win_probability, best_odds.odds)
                 recommendations.append({
                     "bet": best_odds.bet_type,
                     "book": best_odds.book,
                     "odds": best_odds.odds,
-                    "estimated_win_prob": win_prob,
-                    "market_implied_prob": best_odds.implied_prob,
-                    "elo_win_prob": elo_prob if elo_prediction else None,
-                    "elo_edge": elo_edge,
-                    "kelly_stake_pct": kelly_pct * 100,
-                    "recommended_stake": self.bankroll * kelly_pct,
-                    "expected_value": ev,
-                    "reasoning": value_bet["reasoning"]
+                    "estimated_win_prob": win_probability,
+                    "market_implied_prob": market_probability,
+                    "elo_win_prob": elo_probability,
+                    "elo_edge": elo_probability - market_probability,
+                    "model_edge": edge,
+                    "kelly_stake_pct": stake_fraction * 100,
+                    "recommended_stake": self.bankroll * stake_fraction,
+                    "expected_value": ev_per_dollar * 100,
+                    "reasoning": (
+                        "Model probability is a conservative Elo/market blend; "
+                        "it cleared the configured edge and EV thresholds."
+                    ),
                 })
+
+            if not recommendations:
+                strategy_notes.append(
+                    "No bets: no moneyline cleared the minimum edge and expected-value thresholds."
+                )
         
         result = {
             "game": game,
             "elo_prediction": elo_prediction,
             "analysis": ai_analysis,
             "recommendations": recommendations,
-            "all_odds": odds
+            "all_odds": odds,
+            "market_probabilities": market_probabilities,
+            "strategy_notes": strategy_notes,
+            "using_mock_data": self._using_mock_data,
         }
         
         if verbose:
@@ -619,6 +693,8 @@ Return ONLY valid JSON, no other text."""
             print(f"  {analysis['elo_vs_market']}\n")
         
         print("VALUE BETS IDENTIFIED:")
+        if not result["recommendations"]:
+            print("  None")
         for i, rec in enumerate(result["recommendations"], 1):
             print(f"\n  {i}. {rec['bet']}")
             print(f"     Book: {rec['book']}")
@@ -633,6 +709,9 @@ Return ONLY valid JSON, no other text."""
             print(f"     Kelly Stake: {rec['kelly_stake_pct']:.2f}% (${rec['recommended_stake']:.2f})")
             print(f"     Expected Value: ${rec['expected_value']:.2f} per $100 bet")
             print(f"     Reasoning: {rec['reasoning']}")
+
+        for note in result.get("strategy_notes", []):
+            print(f"\nSTRATEGY CHECK: {note}")
         
         print("\nRISK FACTORS:")
         for risk in analysis.get("risk_factors", []):
@@ -749,6 +828,8 @@ def main():
                     home_score,
                     away_score
                 )
+                advisor.elo.processed_game_ids.add(selected_game.game_id)
+                advisor.elo.save_ratings()
                 
                 print(f"\nElo ratings updated!")
                 print(f"  {selected_game.home_team}: {result['home_new_rating']:.0f} ({result['rating_change']:+.1f})")
