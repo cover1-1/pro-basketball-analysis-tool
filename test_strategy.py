@@ -5,6 +5,7 @@ import unittest
 import ledger
 import strategy
 from analysis import BettingAdvisor, Bet, EloRatingSystem, Game, season_for
+import scan_slate
 
 
 class DevigTests(unittest.TestCase):
@@ -177,6 +178,23 @@ class LedgerTests(unittest.TestCase):
         self.assertAlmostEqual(summary["pnl"], 10.0)
         self.assertAlmostEqual(summary["roi"], 1.0)
         self.assertAlmostEqual(summary["model_brier"], 0.16)
+
+
+class SlateScannerTests(unittest.TestCase):
+    def test_global_sizing_cap_applies_to_all_games(self):
+        candidates = [
+            strategy.Candidate("h2h", "A ML", 2.0, "Book", 0.90, 0.50),
+            strategy.Candidate("h2h", "B ML", 2.0, "Book", 0.90, 0.50),
+        ]
+        sized = strategy.size_bets(candidates, bankroll=1000)
+        self.assertLessEqual(
+            sum(bet.stake for bet in sized if bet.rejected is None),
+            1000 * strategy.MAX_TOTAL_EXPOSURE + 1e-9,
+        )
+
+    def test_demo_slate_is_not_live(self):
+        games = [Game("basketball_nba", "A", "B", "demo_001")]
+        self.assertFalse(scan_slate._is_live_slate(games))
 
 
 if __name__ == "__main__":

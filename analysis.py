@@ -113,6 +113,10 @@ class EloRatingSystem:
     
     def predict_game(self, home_team: str, away_team: str) -> Dict:
         """Predict win probabilities and a projected margin using Elo ratings."""
+        # Per-prediction, not cumulative: a slate scan calls this once per game
+        # and must not inherit missing-team warnings from earlier games.
+        self.unknown_teams = set()
+        home_rating = self.get_rating(home_team)
         home_rating = self.get_rating(home_team)
         away_rating = self.get_rating(away_team)
 
@@ -325,6 +329,9 @@ class BettingAdvisor:
         self.bankroll = bankroll
         self.bet_history = []
         self.use_elo = use_elo
+        # A slate scan fetches every event in one API response. Keep those
+        # prices so subsequent per-game analysis does not spend more quota.
+        self._event_odds_cache: Dict[str, List[Bet]] = {}
         
         # Initialize Elo system
         if self.use_elo:
@@ -441,6 +448,38 @@ class BettingAdvisor:
                 key = display.get(label, label) if market != "totals" else label
                 flat[key] = prob
         return flat
+
+    def _parse_event_odds(self, event: Dict) -> List[Bet]:
+        """Turn one Odds API event into the app's normalized quote objects."""
+        bets: List[Bet] = []
+        for bookmaker in event.get("bookmakers", []):
+            book_name = bookmaker.get("title", bookmaker.get("key", "unknown"))
+            for market in bookmaker.get("markets", []):
+                key = market.get("key")
+                for outcome in market.get("outcomes", []):
+                    price = outcome.get("price")
+                    if not price or price <= 1.0:
+                        continue
+                    point = outcome.get("point")
+                    name = outcome.get("name", "")
+                    if key == "h2h":
+                        market_type = "Moneyline"
+                    elif key == "spreads":
+                        market_type = "Spread"
+                    elif key == "totals":
+                        market_type = "Total"
+                    else:
+                        continue
+                    bets.append(Bet(
+                        bet_type=market_type,
+                        odds=float(price),
+                        book=book_name,
+                        implied_prob=self.decimal_to_implied_prob(float(price)),
+                        market=key,
+                        selection=name,
+                        point=point,
+                    ))
+        return bets
     
     def fetch_odds_api(self, sport: str = "basketball_nba",
                        regions: str = "us", markets: str = "h2h,spreads",
@@ -488,13 +527,15 @@ class BettingAdvisor:
             # Parse response into Game objects
             games = []
             for event in data:
-                games.append(Game(
+                game = Game(
                     sport=sport,
                     home_team=event['home_team'],
                     away_team=event['away_team'],
                     game_id=event['id'],
                     commence_time=event['commence_time']
-                ))
+                )
+                games.append(game)
+                self._event_odds_cache[game.game_id] = self._parse_event_odds(event)
             
             print(f"Fetched {len(games)} games from The Odds API")
             print(f"Requests remaining: {response.headers.get('x-requests-remaining', 'Unknown')}")
@@ -506,6 +547,43 @@ class BettingAdvisor:
             print("Falling back to mock data...\n")
             return self._mock_games()
     
+    @staticmethod
+    def parse_event(event: Dict) -> List[Bet]:
+        """Turn one Odds API event into priced ``Bet`` objects.
+
+        Shared by the single-game and whole-slate fetchers so the parsing rules
+        (and therefore the candidate builder) can never diverge.
+        """
+        bets: List[Bet] = []
+        for bookmaker in event.get("bookmakers", []):
+            book_name = bookmaker.get("title", bookmaker.get("key", "unknown"))
+            for market in bookmaker.get("markets", []):
+                key = market.get("key")
+                for outcome in market.get("outcomes", []):
+                    price = outcome.get("price")
+                    if not price or price <= 1.0:
+                        continue
+                    point = outcome.get("point")
+                    name = outcome.get("name", "")
+                    if key == "h2h":
+                        market_type = "Moneyline"
+                    elif key == "spreads":
+                        market_type = "Spread"
+                    elif key == "totals":
+                        market_type = "Total"
+                    else:
+                        continue
+                    bets.append(Bet(
+                        bet_type=market_type,
+                        odds=float(price),
+                        book=book_name,
+                        implied_prob=strategy.implied_prob(float(price)),
+                        market=key,
+                        selection=name,
+                        point=point,
+                    ))
+        return bets
+
     def fetch_game_odds(self, game: Game, api_key: Optional[str] = None,
                         markets: str = "h2h,spreads,totals") -> List[Bet]:
         """Fetch every price for one game, across books and markets.
@@ -536,42 +614,55 @@ class BettingAdvisor:
 
         if not data:
             return []
-        event = data[0]
-        bets: List[Bet] = []
-        for bookmaker in event.get("bookmakers", []):
-            book_name = bookmaker.get("title", bookmaker.get("key", "unknown"))
-            for market in bookmaker.get("markets", []):
-                key = market.get("key")
-                for outcome in market.get("outcomes", []):
-                    price = outcome.get("price")
-                    if not price or price <= 1.0:
-                        continue
-                    point = outcome.get("point")
-                    name = outcome.get("name", "")
-                    if key == "h2h":
-                        label, market_type = f"{name} ML", "Moneyline"
-                    elif key == "spreads":
-                        label = f"{name} {point:+g}" if point is not None else f"{name} spread"
-                        market_type = "Spread"
-                    elif key == "totals":
-                        label = f"{name} {point:g}" if point is not None else name
-                        market_type = "Total"
-                    else:
-                        continue
-                    bets.append(Bet(
-                        bet_type=market_type,
-                        odds=float(price),
-                        book=book_name,
-                        implied_prob=self.decimal_to_implied_prob(float(price)),
-                        market=key,
-                        selection=name,
-                        point=point,
-                    ))
-
+        bets = self.parse_event(data[0])
         if bets:
             print(f"Fetched {len(bets)} prices from "
                   f"{len({b.book for b in bets})} books, {len({b.market for b in bets})} markets")
         return bets
+
+    def fetch_slate(self, sport: str = "basketball_nba",
+                    markets: str = "h2h,spreads",
+                    api_key: Optional[str] = None,
+                    regions: str = "us") -> List[Dict]:
+        """Fetch every upcoming game and its prices in a single API call.
+
+        The Odds API charges per request, not per event, so one call for the
+        whole slate costs the same as one game. Returns a list of
+        ``{"game": Game, "odds": [Bet]}`` dicts.
+        """
+        api_key = api_key or os.environ.get("ODDS_API_KEY")
+        if not api_key:
+            return []
+
+        url = f"https://api.the-odds-api.com/v4/sports/{sport}/odds"
+        params = {
+            "apiKey": api_key,
+            "regions": regions,
+            "markets": markets,
+            "oddsFormat": "decimal",
+        }
+        response = requests.get(url, params=params, timeout=20)
+        response.raise_for_status()
+
+        quota = {
+            "remaining": response.headers.get("x-requests-remaining", "unknown"),
+            "used": response.headers.get("x-requests-used", "unknown"),
+        }
+        slate = []
+        for event in response.json():
+            game = Game(
+                sport=sport,
+                home_team=event.get("home_team", ""),
+                away_team=event.get("away_team", ""),
+                game_id=event.get("id", ""),
+                commence_time=event.get("commence_time"),
+            )
+            slate.append({"game": game, "odds": self.parse_event(event)})
+
+        print(f"Fetched {len(slate)} games in one request "
+              f"(API quota left: {quota['remaining']})")
+        self.last_quota = quota
+        return slate
 
     def get_mock_odds(self, game: Game, api_key: Optional[str] = None) -> List[Bet]:
         """Demo prices, clearly flagged so they can never be treated as real.
